@@ -7,6 +7,7 @@
 //! those): pick Source + Phone (auto-discovered), hit ▶. Closing the window quits
 //! (and stops the stream); ⌘H tucks it away while it keeps broadcasting.
 
+mod camfeed;
 mod gallery;
 mod multipeer;
 mod prefs;
@@ -60,6 +61,8 @@ struct Beam {
     remote_rec: bool, // local toggle intent (the phone has no ack channel)
     preview: Option<PreviewReceiver>,
     preview_tex: Option<egui::TextureHandle>,
+    /// The phone's SRT camera stream (full quality); replaces the MJPEG preview while live.
+    camfeed: camfeed::CamFeed,
     preview_seq: u32, // last frame seq we uploaded → detect new frames
     preview_autostarted: bool, // auto-on once a phone appears; a manual stop sticks
     preview_q_mode: u8, // 0=Low 1=Med 2=High 3=Auto (UI selection)
@@ -216,6 +219,7 @@ impl Beam {
             remote_rec: false,
             preview: None,
             preview_tex: None,
+            camfeed: camfeed::CamFeed::start(),
             preview_seq: 0,
             preview_autostarted: false,
             preview_q_mode: 3, // Auto by default
@@ -835,6 +839,17 @@ impl Beam {
     /// If a newer preview frame arrived, decode it into `preview_tex`. Keeps only
     /// the latest frame — nothing is buffered or stored.
     fn poll_preview(&mut self, ctx: &egui::Context) {
+        if let Some(f) = self.camfeed.take_new(ctx) {
+            let mut rgba = f.bgra;
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2); // BGRA → RGBA
+            }
+            self.show_rgba(ctx, f.w, f.h, &rgba);
+            return;
+        }
+        if self.camfeed.live() {
+            return; // the SRT feed owns the texture; ignore stray MJPEG frames
+        }
         let Some(rx) = &self.preview else { return };
         let seq = rx.frame_seq();
         if seq == self.preview_seq {
@@ -859,25 +874,42 @@ impl Beam {
         }
         if let Ok(img) = image::load_from_memory(jpeg) {
             let rgba = img.to_rgba8();
-            // Luma histogram (BT.709) of the frame, subsampled every 4th pixel.
-            let mut hist = [0u32; 64];
-            let raw = rgba.as_raw();
-            let mut i = 0;
-            while i + 2 < raw.len() {
-                let luma = (raw[i] as u32 * 54 + raw[i + 1] as u32 * 183 + raw[i + 2] as u32 * 19) >> 8;
-                hist[(luma.min(255) as usize) >> 2] += 1;
-                i += 16; // RGBA = 4 bytes → every 4th pixel
-            }
-            self.histogram = hist;
             let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-            let color = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
-            // Replace in place — the old texture is freed, so memory stays bounded.
-            match &mut self.preview_tex {
-                Some(tex) => tex.set(color, egui::TextureOptions::LINEAR),
-                None => {
-                    self.preview_tex =
-                        Some(ctx.load_texture("preview", color, egui::TextureOptions::LINEAR))
-                }
+            self.upload_rgba(ctx, w, h, rgba.as_raw());
+        }
+    }
+
+    /// A decoded camera-feed frame: same meters + texture path as the MJPEG preview.
+    fn show_rgba(&mut self, ctx: &egui::Context, w: usize, h: usize, rgba: &[u8]) {
+        self.last_preview_at = Instant::now();
+        self.preview_frames += 1;
+        let dt = self.preview_fps_at.elapsed().as_secs_f32();
+        if dt >= 1.0 {
+            self.preview_fps = self.preview_frames as f32 / dt;
+            self.preview_frames = 0;
+            self.preview_fps_at = Instant::now();
+        }
+        self.upload_rgba(ctx, w, h, rgba);
+    }
+
+    /// Histogram + texture upload of one RGBA frame.
+    fn upload_rgba(&mut self, ctx: &egui::Context, w: usize, h: usize, raw: &[u8]) {
+        // Luma histogram (BT.709) of the frame, subsampled every 4th pixel.
+        let mut hist = [0u32; 64];
+        let mut i = 0;
+        while i + 2 < raw.len() {
+            let luma = (raw[i] as u32 * 54 + raw[i + 1] as u32 * 183 + raw[i + 2] as u32 * 19) >> 8;
+            hist[(luma.min(255) as usize) >> 2] += 1;
+            i += 16; // RGBA = 4 bytes → every 4th pixel
+        }
+        self.histogram = hist;
+        let color = egui::ColorImage::from_rgba_unmultiplied([w, h], raw);
+        // Replace in place — the old texture is freed, so memory stays bounded.
+        match &mut self.preview_tex {
+            Some(tex) => tex.set(color, egui::TextureOptions::LINEAR),
+            None => {
+                self.preview_tex =
+                    Some(ctx.load_texture("preview", color, egui::TextureOptions::LINEAR))
             }
         }
     }
@@ -1374,6 +1406,15 @@ impl eframe::App for Beam {
         // it keeps streaming; if we crash, it self-stops after the timeout.
         if self.preview.is_some() && self.last_heartbeat.elapsed() >= Duration::from_secs(2) {
             self.last_heartbeat = Instant::now();
+            // One stream from the phone: while its SRT feed is live, stop the MJPEG preview
+            // (a second encode on the phone). The heartbeat re-arms it once the feed ends.
+            if self.camfeed.live() {
+                if let Some(addr) = self.phone() {
+                    self.ctl(addr, CMD_PREVIEW_STOP, 0);
+                } else if self.effective_direct() && self.multipeer.connected() {
+                    self.multipeer.send(control_packet(CMD_PREVIEW_STOP, 0).to_vec(), true);
+                }
+            } else {
             let port = self.preview.as_ref().map(|r| r.port()).unwrap_or(0);
             let q = self.effective_preview_q() as u16;
             if self.effective_direct() && self.multipeer.connected() {
@@ -1384,6 +1425,7 @@ impl eframe::App for Beam {
                 self.ctl(addr, CMD_PREVIEW_START, port);
                 // Re-assert quality (survives a phone-side preview restart that resets it).
                 self.ctl(addr, CMD_PREVIEW_QUALITY, q);
+            }
             }
         }
 
@@ -1898,6 +1940,20 @@ impl eframe::App for Beam {
                                 egui::ScrollArea::vertical()
                                     .show(ui, |ui| self.gesture_controls_ui(ui));
                             });
+                        // Camera feed status: which source the picture is, and its rate.
+                        let feed = if self.camfeed.live() {
+                            format!("● SRT camera feed  {:.1} Mb/s", self.camfeed.mbps())
+                        } else if self.camfeed.connected() {
+                            "SRT: phone connected, waiting for a keyframe…".to_string()
+                        } else {
+                            format!("preview: MJPEG  ·  {}", self.camfeed.status())
+                        };
+                        let col = if self.camfeed.live() {
+                            egui::Color32::from_rgb(90, 220, 130)
+                        } else {
+                            egui::Color32::GRAY
+                        };
+                        ui.label(egui::RichText::new(feed).small().color(col));
                         // Camera remote + histogram pinned under the preview.
                         if self.preview.is_some() {
                             egui::TopBottomPanel::bottom("cam_ctrls")

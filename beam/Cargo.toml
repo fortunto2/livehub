@@ -19,6 +19,10 @@ rtrb = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Camera feed: the phone's SRT stream (camfeed.rs) — pure-Rust SRT, decode in vt-decode.
+srt-tokio = "0.4.4"
+tokio = { version = "1", features = ["rt", "net", "time"] }
+futures = "0.3"
 # eframe's `wgpu` feature ships wgpu with default-features off → enable Metal here
 # (feature unification), same as the main app.
 wgpu = { version = "27", default-features = false, features = ["metal", "wgsl"] }

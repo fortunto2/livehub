@@ -23,6 +23,11 @@ swiftc -O -framework MultipeerConnectivity -framework Foundation \
   "$ROOT/beam/swift/mp-bridge.swift" -o "$APP/Contents/MacOS/mp-bridge" \
   && echo "  ✓ mp-bridge" || echo "  ⚠ mp-bridge build failed (Multipeer disabled)"
 
+echo "› building vt-decode (SRT camera feed decoder)"
+swiftc -O -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation \
+  "$ROOT/beam/swift/vt-decode.swift" -o "$APP/Contents/MacOS/vt-decode" \
+  && echo "  ✓ vt-decode" || echo "  ⚠ vt-decode build failed (camera feed disabled)"
+
 # Ad-hoc sign for a STABLE identity so mic/local-network permissions persist.
 echo "› codesign (ad-hoc)"
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true

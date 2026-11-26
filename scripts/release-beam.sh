@@ -40,12 +40,17 @@ cp "$ROOT/beam/Info.plist" "$APP/Contents/Info.plist"
 echo "› building mp-bridge"
 swiftc -O -framework MultipeerConnectivity -framework Foundation \
   "$ROOT/beam/swift/mp-bridge.swift" -o "$APP/Contents/MacOS/mp-bridge"
+echo "› building vt-decode"
+swiftc -O -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation \
+  "$ROOT/beam/swift/vt-decode.swift" -o "$APP/Contents/MacOS/vt-decode"
 
 # Sign inside-out: nested executables first, the bundle last, or the outer signature
 # is invalidated by whatever is signed after it.
 echo "› codesign (hardened runtime)"
 codesign --force --timestamp --options runtime --sign "$ID" \
   "$APP/Contents/MacOS/mp-bridge"
+codesign --force --timestamp --options runtime --sign "$ID" \
+  "$APP/Contents/MacOS/vt-decode"
 codesign --force --timestamp --options runtime \
   --entitlements "$ROOT/beam/beam.entitlements" --sign "$ID" \
   "$APP/Contents/MacOS/beam"
